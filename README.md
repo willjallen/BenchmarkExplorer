@@ -8,6 +8,7 @@ A disciplined way to collect, run, and visualize your C++ Google Benchmark suite
   `define_benchmark(NAME cache_thrash SOURCES cache_thrash.cpp)`
 - **Unified build output:** All executables go to `build/bin/` (configurable in `benchconfig.yaml`).
 - **Web UI + API:** Discover, build, run, and visualize results in the browser. Charts powered by Chart.js.
+- **UI grouping & controls:** Configure `benchmark_groups` to collect suites. The UI ships with bar/line toggles, log + horizontal switches, metric pickers, and filter chips so you can slice runs by group, scenario, environment, or run options.
 
 ## Quick start
 
@@ -42,6 +43,12 @@ default_run_options:
   iterations: null
   min_time: null
   threads: null
+
+benchmark_groups:
+  spatial_acceleration_structures:
+    title: Spatial Acceleration Structures
+    members:
+      - raycast_bench       # map benchmark binary names into suites
 ```
 
 ### 3) Add your benchmarks
@@ -108,6 +115,8 @@ Open [http://127.0.0.1:8000/](http://127.0.0.1:8000/) (or the URL that prints). 
 * The UI will discover executables in `build/bin/`.
 * You can press **Build All** from the UI to configure & build via CMake.
 * Select benchmarks, tweak options (filters, repetitions, threads, etc.), and **Run**.
+* Benchmarks appear inside collapsible suites based on `benchmark_groups`.
+* Charts can switch between bar/line, log or horizontal axes, and any reported metric (real time, CPU time, counters). Use the filter chips to zero in on a bench family, scenario, group, run option, or hardware context.
 * Results are saved to `webserver/results/` and listed under **History**.
 
 ## Notes

@@ -6,7 +6,8 @@ import shutil
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+import copy
+from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -28,7 +29,15 @@ DEFAULT_CONFIG = {
         "min_time": None,
         "threads": None,
     },
+    "benchmark_groups": {},
 }
+
+
+@dataclass
+class BenchmarkGroup:
+    key: str
+    title: str
+    members: List[str]
 
 
 @dataclass
@@ -40,6 +49,7 @@ class RepositoryConfig:
     cmake_build_type: str
     additional_cmake_args: List[str]
     default_run_options: Dict[str, Any]
+    benchmark_groups: List[BenchmarkGroup]
 
     @staticmethod
     def load_from_root(root_dir: Path) -> "RepositoryConfig":
@@ -50,12 +60,34 @@ class RepositoryConfig:
         else:
             raw = {}
 
-        merged = DEFAULT_CONFIG.copy()
+        merged: Dict[str, Any] = copy.deepcopy(DEFAULT_CONFIG)
         for k, v in raw.items():
-            merged[k] = v if v is not None else merged.get(k)
+            if v is None:
+                continue
+            merged[k] = v
 
         build_dir = root_dir / merged["build_dir"]
         binary_dir = root_dir / merged["binary_dir"]
+
+        raw_groups = merged.get("benchmark_groups", {}) or {}
+        groups: List[BenchmarkGroup] = []
+        if isinstance(raw_groups, dict):
+            for key, value in raw_groups.items():
+                if isinstance(value, dict):
+                    members = value.get("members") or []
+                    title = value.get("title") or key.replace("_", " ").title()
+                elif isinstance(value, list):
+                    members = value
+                    title = key.replace("_", " ").title()
+                else:
+                    continue
+
+                normalized_members = [str(m).strip() for m in members if str(m).strip()]
+                if not normalized_members:
+                    continue
+
+                groups.append(BenchmarkGroup(key=str(key), title=str(title), members=normalized_members))
+
         return RepositoryConfig(
             root_dir=root_dir,
             build_dir=build_dir,
@@ -64,6 +96,7 @@ class RepositoryConfig:
             cmake_build_type=merged["cmake_build_type"],
             additional_cmake_args=list(merged.get("additional_cmake_args", [])),
             default_run_options=dict(merged.get("default_run_options", {})),
+            benchmark_groups=groups,
         )
 
 
@@ -140,16 +173,27 @@ class BenchRunner:
         if not bin_dir.exists():
             return []
 
+        group_lookup: Dict[str, List[Dict[str, str]]] = {}
+        for group in self.config.benchmark_groups:
+            for member in group.members:
+                group_lookup.setdefault(member, []).append({
+                    "key": group.key,
+                    "title": group.title,
+                })
+
         for entry in sorted(bin_dir.iterdir()):
             if is_executable(entry):
                 # Verify it's a Google Benchmark binary
                 code, out, err = run_subprocess([str(entry), "--benchmark_list_tests"], bin_dir, timeout_seconds=10)
                 if code == 0 and out.strip():
+                    groups = group_lookup.get(entry.stem, [])
                     binaries.append({
                         "name": entry.stem,
                         "path": str(entry.resolve()),
                         "dir": str(entry.parent.resolve()),
                         "verified_google_benchmark": True,
+                        "groups": groups,
+                        "primary_group": groups[0] if groups else None,
                     })
         return binaries
 
@@ -231,6 +275,7 @@ class BenchRunner:
             "timestamp_unix": metadata.timestamp_unix,
             "selected_binaries": selected_binary_names,
             "options": effective_options,
+            "metadata": asdict(metadata),
             "binaries": [],
         }
 

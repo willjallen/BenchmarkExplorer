@@ -62,6 +62,14 @@ def get_config() -> Dict[str, Any]:
         "cmake_build_type": cfg.cmake_build_type,
         "additional_cmake_args": cfg.additional_cmake_args,
         "default_run_options": cfg.default_run_options,
+        "benchmark_groups": [
+            {
+                "key": g.key,
+                "title": g.title,
+                "members": g.members,
+            }
+            for g in cfg.benchmark_groups
+        ],
     }
 
 @app.get("/api/benchmarks")

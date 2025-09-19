@@ -55,6 +55,20 @@ class Storage:
         lines.sort(key=lambda r: r.get("timestamp_unix", 0.0), reverse=True)
         return lines[:limit]
 
+    def load_metadata(self, run_id: str) -> Optional[Dict[str, Any]]:
+        with self.history_file.open("r", encoding="utf-8") as fp:
+            for line in fp:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    payload = json.loads(line)
+                except Exception:
+                    continue
+                if payload.get("run_id") == run_id:
+                    return payload
+        return None
+
     def result_file_for(self, run_id: str, binary_name: str) -> Path:
         # One JSON per binary per run
         safe_binary = binary_name.replace("/", "_")
@@ -76,6 +90,13 @@ class Storage:
                 aggregated["binaries"].append(payload)
             except Exception:
                 continue
+
+        meta = self.load_metadata(run_id)
+        if meta:
+            aggregated.setdefault("metadata", meta)
+            aggregated.setdefault("timestamp_unix", meta.get("timestamp_unix"))
+            aggregated.setdefault("selected_binaries", meta.get("selected_binaries", []))
+            aggregated.setdefault("options", meta.get("run_options"))
         return aggregated
 
     def list_runs_with_files(self) -> List[str]:

@@ -62,8 +62,35 @@
       <div class="panel-header">
         <h2>Results</h2>
       </div>
+      <div class="results-toolbar">
+        <div class="chart-controls">
+          <label>Chart
+            <select id="chart-type">
+              <option value="bar">Bar</option>
+              <option value="line">Line</option>
+            </select>
+          </label>
+          <label>Metric
+            <select id="chart-metric"></select>
+          </label>
+          <label class="control-checkbox">
+            <input type="checkbox" id="chart-log-scale">
+            <span>Log scale</span>
+          </label>
+          <label class="control-checkbox">
+            <input type="checkbox" id="chart-horizontal">
+            <span>Horizontal bars</span>
+          </label>
+        </div>
+        <div class="chip-toolbar">
+          <div id="result-chips" class="chip-row"></div>
+          <button id="btn-clear-filters" type="button" class="chip-clear">Clear filters</button>
+        </div>
+      </div>
       <div id="results-container">
-        <canvas id="chart-times"></canvas>
+        <div class="chart-wrapper">
+          <canvas id="chart-times"></canvas>
+        </div>
         <div id="results-table"></div>
       </div>
     </section>

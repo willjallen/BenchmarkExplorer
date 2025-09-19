@@ -10,3 +10,9 @@ default_run_options:
   iterations: null       # int or null
   min_time: null         # float seconds or null
   threads: null          # int or null
+
+benchmark_groups:
+  spatial_acceleration_structures:
+    title: Spatial Acceleration Structures
+    members:
+      - raycast_bench
