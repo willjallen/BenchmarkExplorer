@@ -1,0 +1,20 @@
+# Build and tooling
+build/
+CMakeFiles/
+CMakeCache.txt
+*.ninja
+*.sln
+*.vcxproj*
+compile_commands.json
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Webserver results
+webserver/results/
+
+# OS cruft
+.DS_Store
+Thumbs.db

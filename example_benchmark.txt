@@ -1,0 +1,604 @@
+Friend, here’s a complete, single-file C++17 version wired for **Google Benchmark**. It registers three benchmarks per scenario:
+
+1. **UnsortedTraversal** — process queries in original order.
+2. **SortedTraversalOnly** — traverse in a precomputed sorted order (excludes sort cost).
+3. **SortedIncludingSort** — compute sort keys + sort + traverse each iteration (includes sort cost).
+
+All data generation and cache-thrashing are excluded from timing via `PauseTiming/ResumeTiming`. Counters report rays/sec (rate), hit/miss counts, and average voxels per ray. Scenarios are easy to edit at the bottom.
+
+> **Build (example)**
+> `g++ -O3 -DNDEBUG -std=c++17 raycast_bench.cc -lbenchmark -lpthread`
+> or with clang:
+> `clang++ -O3 -DNDEBUG -std=c++17 raycast_bench.cc -lbenchmark -lpthread`
+
+```cpp
+// raycast_bench.cc
+// Google Benchmark harness comparing unsorted vs sorted ray processing.
+//
+// What this measures (per scenario):
+//   - UnsortedTraversal: traverse rays in given order.
+//   - SortedTraversalOnly: traverse rays in a precomputed sorted order (no sort cost).
+//   - SortedIncludingSort: compute keys + sort + traverse within the measured region.
+//
+// Notes:
+//   - Data generation, cache thrashing, and any precomputation for "TraversalOnly" are excluded
+//     from timing using PauseTiming/ResumeTiming.
+//   - Counters report RaysPerSecond (rate), Hits, Misses, and AvgVoxelsPerRay.
+//   - Sorting groups by coarse start bins and quantized direction bins to induce locality.
+//
+// Compile example:
+//   g++ -O3 -DNDEBUG -std=c++17 raycast_bench.cc -lbenchmark -lpthread
+//
+// Run examples:
+//   ./a.out
+//   ./a.out --benchmark_filter=SortedIncludingSort
+//   ./a.out --benchmark_min_time=2.0
+
+#include <benchmark/benchmark.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <numeric>
+#include <random>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+// ----------------------------- Math / Geometry -----------------------------
+
+struct Vector3 {
+    float x;
+    float y;
+    float z;
+};
+
+static inline Vector3 make_vector3(float x, float y, float z) { return Vector3{x, y, z}; }
+
+static inline float length_of_vector3(const Vector3 &v) {
+    return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+}
+
+static inline Vector3 normalized_vector3(const Vector3 &v) {
+    float len = length_of_vector3(v);
+    if (len == 0.0f) return Vector3{0.0f, 0.0f, 0.0f};
+    float inv = 1.0f / len;
+    return Vector3{v.x * inv, v.y * inv, v.z * inv};
+}
+
+static inline Vector3 add_vector3(const Vector3 &a, const Vector3 &b) {
+    return Vector3{a.x + b.x, a.y + b.y, a.z + b.z};
+}
+
+static inline Vector3 scale_vector3(const Vector3 &a, float s) {
+    return Vector3{a.x * s, a.y * s, a.z * s};
+}
+
+static inline float clamp_float(float v, float lo, float hi) {
+    return std::max(lo, std::min(v, hi));
+}
+
+struct RayQuery {
+    Vector3 start;
+    Vector3 direction; // normalized
+};
+
+// ----------------------------- Scenario Config -----------------------------
+
+struct ScenarioConfig {
+    std::string scenario_name;
+    int grid_x;
+    int grid_y;
+    int grid_z;
+    int number_of_rays;
+    float occupancy_probability;   // probability a voxel is solid
+    int coarse_tile_size;          // spatial bin size (voxels) for sort key
+    int direction_azimuth_bins;    // azimuth quantization for sort key
+    int direction_elevation_bins;  // elevation quantization for sort key
+    bool starts_are_clustered;
+    float start_cluster_stddev_voxels; // clustering stddev in voxel units
+    float direction_jitter_stddev;     // direction jitter stddev around cluster axis
+};
+
+// Global seed for reproducibility.
+static constexpr uint64_t kGlobalSeed = 0xDEADBEEFCAFEBABEull;
+static constexpr float kPi = 3.14159265358979323846f;
+
+// ----------------------------- Grid Helpers -----------------------------
+
+static inline size_t linear_index_3d(int x, int y, int z, int dim_x, int dim_y, int /*dim_z*/) {
+    return static_cast<size_t>(x)
+        + static_cast<size_t>(dim_x) * (static_cast<size_t>(y)
+        + static_cast<size_t>(dim_y) * static_cast<size_t>(z));
+}
+
+static inline bool is_inside_grid(int x, int y, int z, int dim_x, int dim_y, int dim_z) {
+    return (x >= 0 && x < dim_x && y >= 0 && y < dim_y && z >= 0 && z < dim_z);
+}
+
+struct DDAResult {
+    bool did_hit;
+    int number_of_voxels_visited;
+    float approximate_distance_traveled;
+};
+
+// 3D DDA traversal through a unit grid represented by bytes (nonzero = solid).
+static inline DDAResult traverse_grid_dda(
+    const std::vector<uint8_t> &grid,
+    int dim_x, int dim_y, int dim_z,
+    const RayQuery &ray,
+    int maximum_steps
+) {
+    int voxel_x = static_cast<int>(std::floor(ray.start.x));
+    int voxel_y = static_cast<int>(std::floor(ray.start.y));
+    int voxel_z = static_cast<int>(std::floor(ray.start.z));
+
+    float dir_x = ray.direction.x;
+    float dir_y = ray.direction.y;
+    float dir_z = ray.direction.z;
+
+    int step_x = 0, step_y = 0, step_z = 0;
+    float t_max_x = std::numeric_limits<float>::infinity();
+    float t_max_y = std::numeric_limits<float>::infinity();
+    float t_max_z = std::numeric_limits<float>::infinity();
+    float t_delta_x = std::numeric_limits<float>::infinity();
+    float t_delta_y = std::numeric_limits<float>::infinity();
+    float t_delta_z = std::numeric_limits<float>::infinity();
+
+    if (dir_x > 0.0f) {
+        step_x = +1;
+        float next_voxel_boundary = std::floor(ray.start.x) + 1.0f;
+        t_max_x = (next_voxel_boundary - ray.start.x) / dir_x;
+        t_delta_x = 1.0f / dir_x;
+    } else if (dir_x < 0.0f) {
+        step_x = -1;
+        float next_voxel_boundary = ray.start.x - std::floor(ray.start.x);
+        t_max_x = next_voxel_boundary / (-dir_x);
+        t_delta_x = 1.0f / (-dir_x);
+    }
+    if (dir_y > 0.0f) {
+        step_y = +1;
+        float next_voxel_boundary = std::floor(ray.start.y) + 1.0f;
+        t_max_y = (next_voxel_boundary - ray.start.y) / dir_y;
+        t_delta_y = 1.0f / dir_y;
+    } else if (dir_y < 0.0f) {
+        step_y = -1;
+        float next_voxel_boundary = ray.start.y - std::floor(ray.start.y);
+        t_max_y = next_voxel_boundary / (-dir_y);
+        t_delta_y = 1.0f / (-dir_y);
+    }
+    if (dir_z > 0.0f) {
+        step_z = +1;
+        float next_voxel_boundary = std::floor(ray.start.z) + 1.0f;
+        t_max_z = (next_voxel_boundary - ray.start.z) / dir_z;
+        t_delta_z = 1.0f / dir_z;
+    } else if (dir_z < 0.0f) {
+        step_z = -1;
+        float next_voxel_boundary = ray.start.z - std::floor(ray.start.z);
+        t_max_z = next_voxel_boundary / (-dir_z);
+        t_delta_z = 1.0f / (-dir_z);
+    }
+
+    int number_of_voxels_visited = 0;
+    float approximate_distance_traveled = 0.0f;
+
+    if (is_inside_grid(voxel_x, voxel_y, voxel_z, dim_x, dim_y, dim_z)) {
+        ++number_of_voxels_visited;
+        if (grid[linear_index_3d(voxel_x, voxel_y, voxel_z, dim_x, dim_y, dim_z)] != 0) {
+            return DDAResult{true, number_of_voxels_visited, 0.0f};
+        }
+    }
+
+    for (int step = 0; step < maximum_steps; ++step) {
+        if (t_max_x <= t_max_y && t_max_x <= t_max_z) {
+            approximate_distance_traveled = t_max_x;
+            t_max_x += t_delta_x;
+            voxel_x += step_x;
+        } else if (t_max_y <= t_max_x && t_max_y <= t_max_z) {
+            approximate_distance_traveled = t_max_y;
+            t_max_y += t_delta_y;
+            voxel_y += step_y;
+        } else {
+            approximate_distance_traveled = t_max_z;
+            t_max_z += t_delta_z;
+            voxel_z += step_z;
+        }
+
+        if (!is_inside_grid(voxel_x, voxel_y, voxel_z, dim_x, dim_y, dim_z)) {
+            return DDAResult{false, number_of_voxels_visited, approximate_distance_traveled};
+        }
+
+        ++number_of_voxels_visited;
+
+        if (grid[linear_index_3d(voxel_x, voxel_y, voxel_z, dim_x, dim_y, dim_z)] != 0) {
+            return DDAResult{true, number_of_voxels_visited, approximate_distance_traveled};
+        }
+    }
+
+    return DDAResult{false, number_of_voxels_visited, approximate_distance_traveled};
+}
+
+// ----------------------------- Data Generation -----------------------------
+
+static inline Vector3 random_unit_vector(std::mt19937_64 &rng, std::normal_distribution<float> &normal_dist) {
+    Vector3 v{normal_dist(rng), normal_dist(rng), normal_dist(rng)};
+    Vector3 n = normalized_vector3(v);
+    if (n.x == 0.0f && n.y == 0.0f && n.z == 0.0f) return Vector3{1.0f, 0.0f, 0.0f};
+    return n;
+}
+
+static std::vector<uint8_t> build_occupancy_grid(
+    const ScenarioConfig &cfg,
+    std::mt19937_64 &rng
+) {
+    size_t total_voxels = static_cast<size_t>(cfg.grid_x) * static_cast<size_t>(cfg.grid_y) * static_cast<size_t>(cfg.grid_z);
+    std::vector<uint8_t> grid(total_voxels, 0);
+    std::bernoulli_distribution occupied(cfg.occupancy_probability);
+    for (size_t i = 0; i < total_voxels; ++i) grid[i] = occupied(rng) ? 1 : 0;
+    return grid;
+}
+
+static std::vector<RayQuery> generate_rays(
+    const ScenarioConfig &cfg,
+    std::mt19937_64 &rng
+) {
+    std::vector<RayQuery> rays;
+    rays.reserve(static_cast<size_t>(cfg.number_of_rays));
+
+    std::uniform_real_distribution<float> uniform_start_x(0.0f, static_cast<float>(cfg.grid_x) - 1e-3f);
+    std::uniform_real_distribution<float> uniform_start_y(0.0f, static_cast<float>(cfg.grid_y) - 1e-3f);
+    std::uniform_real_distribution<float> uniform_start_z(0.0f, static_cast<float>(cfg.grid_z) - 1e-3f);
+    std::normal_distribution<float> normal_dist(0.0f, 1.0f);
+
+    const int number_of_clusters = cfg.starts_are_clustered ? std::max(4, cfg.number_of_rays / 4096) : 0;
+    std::vector<Vector3> cluster_centers;
+    std::vector<Vector3> cluster_directions;
+
+    if (cfg.starts_are_clustered) {
+        cluster_centers.reserve(static_cast<size_t>(number_of_clusters));
+        cluster_directions.reserve(static_cast<size_t>(number_of_clusters));
+        for (int i = 0; i < number_of_clusters; ++i) {
+            cluster_centers.push_back(Vector3{uniform_start_x(rng), uniform_start_y(rng), uniform_start_z(rng)});
+            cluster_directions.push_back(random_unit_vector(rng, normal_dist));
+        }
+    }
+
+    std::normal_distribution<float> start_cluster_noise(0.0f, cfg.start_cluster_stddev_voxels);
+    std::normal_distribution<float> direction_jitter_noise(0.0f, cfg.direction_jitter_stddev);
+    std::uniform_int_distribution<int> cluster_picker(0, std::max(0, number_of_clusters - 1));
+
+    for (int i = 0; i < cfg.number_of_rays; ++i) {
+        Vector3 start;
+        Vector3 dir;
+        if (!cfg.starts_are_clustered) {
+            start = Vector3{uniform_start_x(rng), uniform_start_y(rng), uniform_start_z(rng)};
+            dir = random_unit_vector(rng, normal_dist);
+        } else {
+            int cluster_index = cluster_picker(rng);
+            Vector3 c = cluster_centers[static_cast<size_t>(cluster_index)];
+            start = Vector3{
+                clamp_float(c.x + start_cluster_noise(rng), 0.0f, static_cast<float>(cfg.grid_x) - 1e-3f),
+                clamp_float(c.y + start_cluster_noise(rng), 0.0f, static_cast<float>(cfg.grid_y) - 1e-3f),
+                clamp_float(c.z + start_cluster_noise(rng), 0.0f, static_cast<float>(cfg.grid_z) - 1e-3f)
+            };
+            Vector3 base_dir = cluster_directions[static_cast<size_t>(cluster_index)];
+            Vector3 jitter{direction_jitter_noise(rng), direction_jitter_noise(rng), direction_jitter_noise(rng)};
+            dir = normalized_vector3(add_vector3(base_dir, jitter));
+            if (dir.x == 0.0f && dir.y == 0.0f && dir.z == 0.0f) dir = base_dir;
+        }
+        rays.push_back(RayQuery{start, dir});
+    }
+
+    return rays;
+}
+
+// ----------------------------- Sorting Key -----------------------------
+
+static inline uint64_t compute_ray_sort_key(const RayQuery &rq, const ScenarioConfig &cfg) {
+    int safe_tile = std::max(1, cfg.coarse_tile_size);
+
+    int bin_x = std::min(cfg.grid_x - 1, std::max(0, static_cast<int>(rq.start.x) / safe_tile));
+    int bin_y = std::min(cfg.grid_y - 1, std::max(0, static_cast<int>(rq.start.y) / safe_tile));
+    int bin_z = std::min(cfg.grid_z - 1, std::max(0, static_cast<int>(rq.start.z) / safe_tile));
+
+    int bins_x = std::max(1, cfg.grid_x / safe_tile);
+    int bins_y = std::max(1, cfg.grid_y / safe_tile);
+
+    int spatial_id = (bin_z * bins_y + bin_y) * bins_x + bin_x;
+
+    float azimuth = std::atan2(rq.direction.z, rq.direction.x); // [−pi, pi]
+    if (azimuth < 0.0f) azimuth += 2.0f * kPi;                  // [0, 2pi)
+    float elevation = std::acos(clamp_float(rq.direction.y, -1.0f, 1.0f)); // [0, pi]
+
+    int az_bin = std::min(cfg.direction_azimuth_bins - 1,
+                          std::max(0, static_cast<int>(std::floor((azimuth / (2.0f * kPi)) * cfg.direction_azimuth_bins))));
+    int el_bin = std::min(cfg.direction_elevation_bins - 1,
+                          std::max(0, static_cast<int>(std::floor((elevation / kPi) * cfg.direction_elevation_bins))));
+
+    uint32_t direction_id = static_cast<uint32_t>(el_bin * cfg.direction_azimuth_bins + az_bin);
+
+    uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(spatial_id)) << 20) | static_cast<uint64_t>(direction_id);
+    return key;
+}
+
+// ----------------------------- Cache Thrash -----------------------------
+
+static void thrash_caches() {
+    static const size_t bytes_to_touch = 64ull * 1024ull * 1024ull; // 64 MB
+    static std::vector<uint8_t> buffer(bytes_to_touch, 1u);
+    volatile uint64_t sink = 0;
+    for (size_t i = 0; i < buffer.size(); i += 64) {
+        sink += buffer[i];
+        buffer[i] = static_cast<uint8_t>((buffer[i] + 1u) & 0xFFu);
+    }
+    benchmark::DoNotOptimize(sink);
+}
+
+// ----------------------------- Measurement Helpers -----------------------------
+
+struct MeasurementSummary {
+    uint64_t number_of_hits = 0;
+    uint64_t number_of_misses = 0;
+    uint64_t total_voxels_visited = 0;
+    double average_voxels_per_ray = 0.0;
+};
+
+static MeasurementSummary compute_unsorted_summary(
+    const std::vector<uint8_t> &grid,
+    int dim_x, int dim_y, int dim_z,
+    const std::vector<RayQuery> &rays
+) {
+    MeasurementSummary summary{};
+    for (const RayQuery &rq : rays) {
+        DDAResult result = traverse_grid_dda(grid, dim_x, dim_y, dim_z, rq, /*maximum_steps=*/4096);
+        summary.total_voxels_visited += static_cast<uint64_t>(result.number_of_voxels_visited);
+        if (result.did_hit) ++summary.number_of_hits; else ++summary.number_of_misses;
+    }
+    summary.average_voxels_per_ray = static_cast<double>(summary.total_voxels_visited) / static_cast<double>(rays.size());
+    return summary;
+}
+
+// ----------------------------- Benchmarks -----------------------------
+
+static void Benchmark_UnsortedTraversal(benchmark::State &state, const ScenarioConfig cfg) {
+    // Generate dataset once per benchmark run (not timed).
+    state.PauseTiming();
+    std::mt19937_64 rng(kGlobalSeed);
+    std::vector<uint8_t> grid = build_occupancy_grid(cfg, rng);
+    std::vector<RayQuery> rays = generate_rays(cfg, rng);
+    MeasurementSummary baseline = compute_unsorted_summary(grid, cfg.grid_x, cfg.grid_y, cfg.grid_z, rays);
+    state.SetLabel(cfg.scenario_name);
+    state.ResumeTiming();
+
+    for (auto _ : state) {
+        state.PauseTiming();
+        thrash_caches();
+        state.ResumeTiming();
+
+        uint64_t local_hits = 0;
+        uint64_t local_misses = 0;
+        uint64_t local_voxels = 0;
+        uint64_t prevention_sink = 0;
+
+        for (const RayQuery &rq : rays) {
+            DDAResult result = traverse_grid_dda(grid, cfg.grid_x, cfg.grid_y, cfg.grid_z, rq, /*maximum_steps=*/4096);
+            local_voxels += static_cast<uint64_t>(result.number_of_voxels_visited);
+            if (result.did_hit) ++local_hits; else ++local_misses;
+            prevention_sink += static_cast<uint64_t>(result.number_of_voxels_visited) + (result.did_hit ? 1ull : 0ull);
+        }
+        benchmark::DoNotOptimize(prevention_sink);
+        benchmark::ClobberMemory();
+    }
+
+    // Useful counters (constant per iteration)
+    state.counters["RaysPerSecond"] = benchmark::Counter(static_cast<double>(cfg.number_of_rays),
+                                                         benchmark::Counter::kIsIterationInvariantRate);
+    state.counters["RaysPerIteration"] = static_cast<double>(cfg.number_of_rays);
+    state.counters["Hits"] = static_cast<double>(baseline.number_of_hits);
+    state.counters["Misses"] = static_cast<double>(baseline.number_of_misses);
+    state.counters["AvgVoxelsPerRay"] = baseline.average_voxels_per_ray;
+}
+
+static void Benchmark_SortedTraversalOnly(benchmark::State &state, const ScenarioConfig cfg) {
+    // Generate dataset and precompute sorted order (not timed).
+    state.PauseTiming();
+    std::mt19937_64 rng(kGlobalSeed);
+    std::vector<uint8_t> grid = build_occupancy_grid(cfg, rng);
+    std::vector<RayQuery> rays = generate_rays(cfg, rng);
+    MeasurementSummary baseline = compute_unsorted_summary(grid, cfg.grid_x, cfg.grid_y, cfg.grid_z, rays);
+
+    // Precompute keys and sorted indices once, outside measured time:
+    std::vector<std::pair<uint64_t, uint32_t>> key_and_index;
+    key_and_index.reserve(rays.size());
+    for (uint32_t i = 0; i < static_cast<uint32_t>(rays.size()); ++i) {
+        key_and_index.emplace_back(compute_ray_sort_key(rays[i], cfg), i);
+    }
+    std::stable_sort(key_and_index.begin(), key_and_index.end(),
+                     [](const auto &a, const auto &b){ return a.first < b.first; });
+    std::vector<uint32_t> sorted_indices;
+    sorted_indices.reserve(rays.size());
+    for (const auto &kv : key_and_index) sorted_indices.push_back(kv.second);
+
+    state.SetLabel(cfg.scenario_name);
+    state.ResumeTiming();
+
+    for (auto _ : state) {
+        state.PauseTiming();
+        thrash_caches();
+        state.ResumeTiming();
+
+        uint64_t prevention_sink = 0;
+        uint64_t local_hits = 0, local_misses = 0, local_voxels = 0;
+
+        for (uint32_t idx : sorted_indices) {
+            const RayQuery &rq = rays[idx];
+            DDAResult result = traverse_grid_dda(grid, cfg.grid_x, cfg.grid_y, cfg.grid_z, rq, /*maximum_steps=*/4096);
+            local_voxels += static_cast<uint64_t>(result.number_of_voxels_visited);
+            if (result.did_hit) ++local_hits; else ++local_misses;
+            prevention_sink += static_cast<uint64_t>(result.number_of_voxels_visited) + (result.did_hit ? 1ull : 0ull);
+        }
+        benchmark::DoNotOptimize(prevention_sink);
+        benchmark::ClobberMemory();
+    }
+
+    state.counters["RaysPerSecond"] = benchmark::Counter(static_cast<double>(cfg.number_of_rays),
+                                                         benchmark::Counter::kIsIterationInvariantRate);
+    state.counters["RaysPerIteration"] = static_cast<double>(cfg.number_of_rays);
+    state.counters["Hits"] = static_cast<double>(baseline.number_of_hits);
+    state.counters["Misses"] = static_cast<double>(baseline.number_of_misses);
+    state.counters["AvgVoxelsPerRay"] = baseline.average_voxels_per_ray;
+}
+
+static void Benchmark_SortedIncludingSort(benchmark::State &state, const ScenarioConfig cfg) {
+    // Generate dataset once per benchmark (not timed).
+    state.PauseTiming();
+    std::mt19937_64 rng(kGlobalSeed);
+    std::vector<uint8_t> grid = build_occupancy_grid(cfg, rng);
+    std::vector<RayQuery> rays = generate_rays(cfg, rng);
+    MeasurementSummary baseline = compute_unsorted_summary(grid, cfg.grid_x, cfg.grid_y, cfg.grid_z, rays);
+
+    // Reserve buffers to avoid reallocation during measured iterations:
+    std::vector<std::pair<uint64_t, uint32_t>> key_and_index;
+    key_and_index.reserve(rays.size());
+    std::vector<uint32_t> sorted_indices;
+    sorted_indices.reserve(rays.size());
+
+    state.SetLabel(cfg.scenario_name);
+    state.ResumeTiming();
+
+    for (auto _ : state) {
+        state.PauseTiming();
+        thrash_caches();
+        state.ResumeTiming();
+
+        key_and_index.clear();
+        for (uint32_t i = 0; i < static_cast<uint32_t>(rays.size()); ++i) {
+            key_and_index.emplace_back(compute_ray_sort_key(rays[i], cfg), i);
+        }
+        std::stable_sort(key_and_index.begin(), key_and_index.end(),
+                         [](const auto &a, const auto &b){ return a.first < b.first; });
+
+        sorted_indices.clear();
+        for (const auto &kv : key_and_index) sorted_indices.push_back(kv.second);
+
+        uint64_t prevention_sink = 0;
+        uint64_t local_hits = 0, local_misses = 0, local_voxels = 0;
+
+        for (uint32_t idx : sorted_indices) {
+            const RayQuery &rq = rays[idx];
+            DDAResult result = traverse_grid_dda(grid, cfg.grid_x, cfg.grid_y, cfg.grid_z, rq, /*maximum_steps=*/4096);
+            local_voxels += static_cast<uint64_t>(result.number_of_voxels_visited);
+            if (result.did_hit) ++local_hits; else ++local_misses;
+            prevention_sink += static_cast<uint64_t>(result.number_of_voxels_visited) + (result.did_hit ? 1ull : 0ull);
+        }
+        benchmark::DoNotOptimize(prevention_sink);
+        benchmark::ClobberMemory();
+    }
+
+    state.counters["RaysPerSecond"] = benchmark::Counter(static_cast<double>(cfg.number_of_rays),
+                                                         benchmark::Counter::kIsIterationInvariantRate);
+    state.counters["RaysPerIteration"] = static_cast<double>(cfg.number_of_rays);
+    state.counters["Hits"] = static_cast<double>(baseline.number_of_hits);
+    state.counters["Misses"] = static_cast<double>(baseline.number_of_misses);
+    state.counters["AvgVoxelsPerRay"] = baseline.average_voxels_per_ray;
+}
+
+// ----------------------------- Scenario Registration -----------------------------
+
+static void RegisterBenchmarks(const std::vector<ScenarioConfig> &scenarios) {
+    for (const ScenarioConfig &cfg : scenarios) {
+        // Unsorted
+        benchmark::RegisterBenchmark(
+            ("UnsortedTraversal/" + cfg.scenario_name).c_str(),
+            [cfg](benchmark::State &state){ Benchmark_UnsortedTraversal(state, cfg); })
+            ->Unit(benchmark::kMillisecond);
+
+        // Sorted traversal only (exclude sort cost)
+        benchmark::RegisterBenchmark(
+            ("SortedTraversalOnly/" + cfg.scenario_name).c_str(),
+            [cfg](benchmark::State &state){ Benchmark_SortedTraversalOnly(state, cfg); })
+            ->Unit(benchmark::kMillisecond);
+
+        // Sorted including sort cost
+        benchmark::RegisterBenchmark(
+            ("SortedIncludingSort/" + cfg.scenario_name).c_str(),
+            [cfg](benchmark::State &state){ Benchmark_SortedIncludingSort(state, cfg); })
+            ->Unit(benchmark::kMillisecond);
+    }
+}
+
+// ----------------------------- Main -----------------------------
+
+int main(int argc, char** argv) {
+    // Define scenarios here. Adjust parameters to probe behavior space.
+    std::vector<ScenarioConfig> scenarios = {
+        // Uniform random rays, moderate grid, moderate occupancy.
+        ScenarioConfig{
+            "UniformRandom_5pctOcc",
+            /*grid_x*/ 128, /*grid_y*/ 128, /*grid_z*/ 128,
+            /*number_of_rays*/ 120000,
+            /*occupancy_probability*/ 0.05f,
+            /*coarse_tile_size*/ 8,
+            /*direction_azimuth_bins*/ 32,
+            /*direction_elevation_bins*/ 16,
+            /*starts_are_clustered*/ false,
+            /*start_cluster_stddev_voxels*/ 2.0f,
+            /*direction_jitter_stddev*/ 0.1f
+        },
+        // Clustered starts with semi-collimated directions (more batch coherence).
+        ScenarioConfig{
+            "Clustered_Collimated_5pctOcc",
+            /*grid_x*/ 128, /*grid_y*/ 128, /*grid_z*/ 128,
+            /*number_of_rays*/ 120000,
+            /*occupancy_probability*/ 0.05f,
+            /*coarse_tile_size*/ 8,
+            /*direction_azimuth_bins*/ 32,
+            /*direction_elevation_bins*/ 16,
+            /*starts_are_clustered*/ true,
+            /*start_cluster_stddev_voxels*/ 3.0f,
+            /*direction_jitter_stddev*/ 0.15f
+        },
+        // Sparser grid (longer traversals).
+        ScenarioConfig{
+            "UniformRandom_1pctOcc",
+            /*grid_x*/ 128, /*grid_y*/ 128, /*grid_z*/ 128,
+            /*number_of_rays*/ 100000,
+            /*occupancy_probability*/ 0.01f,
+            /*coarse_tile_size*/ 8,
+            /*direction_azimuth_bins*/ 32,
+            /*direction_elevation_bins*/ 16,
+            /*starts_are_clustered*/ false,
+            /*start_cluster_stddev_voxels*/ 2.0f,
+            /*direction_jitter_stddev*/ 0.1f
+        },
+        // Denser grid (shorter traversals).
+        ScenarioConfig{
+            "UniformRandom_20pctOcc",
+            /*grid_x*/ 128, /*grid_y*/ 128, /*grid_z*/ 128,
+            /*number_of_rays*/ 120000,
+            /*occupancy_probability*/ 0.20f,
+            /*coarse_tile_size*/ 8,
+            /*direction_azimuth_bins*/ 32,
+            /*direction_elevation_bins*/ 16,
+            /*starts_are_clustered*/ false,
+            /*start_cluster_stddev_voxels*/ 2.0f,
+            /*direction_jitter_stddev*/ 0.1f
+        }
+    };
+
+    benchmark::Initialize(&argc, argv);
+    RegisterBenchmarks(scenarios);
+    benchmark::RunSpecifiedBenchmarks();
+    return 0;
+}
+```
+
+If you want to expand the experimental surface, add scenarios (e.g., `256^3` grids, different `coarse_tile_size`, direction bin counts, stronger/weaker clustering). You can also add a `SortOnly` benchmark by copying the “including sort” one and removing the traversal loop.
+

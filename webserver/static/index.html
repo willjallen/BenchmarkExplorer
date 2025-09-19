@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>BenchHub</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+</head>
+<body>
+  <header>
+    <h1>BenchHub</h1>
+    <div id="config-summary"></div>
+  </header>
+
+  <main>
+    <section class="panel">
+      <div class="panel-header">
+        <h2>Benchmarks</h2>
+        <div class="actions">
+          <button id="btn-refresh">Refresh</button>
+          <button id="btn-build">Build All</button>
+          <button id="btn-select-all">Select All</button>
+          <button id="btn-clear-all">Clear</button>
+          <button id="btn-run">Run Selected</button>
+        </div>
+      </div>
+      <div id="bench-list" class="bench-list"></div>
+
+      <div class="panel-subsection">
+        <h3>Run Options</h3>
+        <div class="options-grid">
+          <label>Filter (regex)
+            <input type="text" id="opt-filter" placeholder="e.g. BM_SortVector/.*">
+          </label>
+          <label>Time unit
+            <select id="opt-time-unit">
+              <option value="">(default)</option>
+              <option value="ns">ns</option>
+              <option value="us">us</option>
+              <option value="ms">ms</option>
+              <option value="s">s</option>
+            </select>
+          </label>
+          <label>Repetitions
+            <input type="number" id="opt-repetitions" min="1" step="1" placeholder="1">
+          </label>
+          <label>Iterations
+            <input type="number" id="opt-iterations" min="1" step="1" placeholder="">
+          </label>
+          <label>Min time (s)
+            <input type="number" id="opt-min-time" min="0" step="0.01" placeholder="">
+          </label>
+          <label>Threads
+            <input type="number" id="opt-threads" min="1" step="1" placeholder="">
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-header">
+        <h2>Results</h2>
+      </div>
+      <div id="results-container">
+        <canvas id="chart-times"></canvas>
+        <div id="results-table"></div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-header">
+        <h2>History</h2>
+        <button id="btn-refresh-history">Refresh History</button>
+      </div>
+      <div id="history-list"></div>
+    </section>
+  </main>
+
+  <footer>
+    <span>Built with FastAPI + Chart.js • Local runner • Keep experiments honest.</span>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

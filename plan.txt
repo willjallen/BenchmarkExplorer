@@ -1,0 +1,1412 @@
+Okay, so I've had this idea for a while, and basically I want to construct a bunch of benchmarks in C++. I'm going to use the Google Benchmark Suite. So I'll have the root directory, this would be a git repository, then in the directory under that of the benchmarks directory, and inside that I'll have a bunch of directories for different benchmarks. So one, for example, would be testing cache thrashing, another would be testing the speed of a sort operation, whatever. They're all independently in their own directories, but they're all constructed using the same Google Benchmark Test Suite setup. And then back in the root directory, what I want to do is have some sort of web page that can easily interface with all of these benchmarks. So you can run each of them, you can run all of them, and then you can click on each one, and it'll show you a bunch of graphs and statistics and stuff like that. Yeah, so I want you to write the back half of it. I want you to kind of set up the root directory with a readme and everything else, and then I want you to write the basic web server. Maybe in its own directory call it like web server, so you'll have in the root directory like readme, and then the benchmarks directory, and then the web server directory. You can use whatever framework you want, like the web server. Yeah, I basically just want to be able to open the web server, go to my Chrome browser, have it discover all of my benchmark tests in a really neat, organized way, and something that's human-readable and nice to look at. And then I can click a button, and it'll run a benchmark or a group of them or whatever, and then it'll take the output results of those benchmarks and render them nicely to graphs and all sorts of stuff.
+
+
+
+Initial Plan:
+Friend, let’s make this concrete and runnable.
+
+Below is a **complete, copy‑pasteable repo scaffold** for a C++/Google Benchmark hub with a Python FastAPI web server. It:
+
+* auto-discovers benchmark binaries (by default from `build/bin`)
+* can build everything (via CMake) from the web UI or API
+* runs one, many, or all benchmarks with customizable options
+* stores run results
+* renders clean graphs (Chart.js) and tables in your browser
+
+I’m opinionated to keep this tight and consistent, but not clingy. You can swap pieces later.
+
+---
+
+## How it’s organized
+
+* **Root CMake** + a tiny CMake utility to standardize Google Benchmark linkage and executable placement.
+* **Benchmarks** live in `benchmarks/<your_bench_name>/` with their own `CMakeLists.txt` that calls a provided macro `define_benchmark(...)`. All executables land in `build/bin/` (configurable).
+* **Web server** is a FastAPI app in `webserver/` serving a small single-page UI (HTML/JS/CSS) and a JSON API.
+* **Config** in `benchconfig.yaml` (e.g., build directory, generator, default options).
+
+### Assumptions (you can change them)
+
+* You use **CMake** to build benchmarks.
+* Each benchmark subdirectory has a `CMakeLists.txt` that calls the macro `define_benchmark(NAME ... SOURCES ...)` (provided below).
+* Built benchmark executables live under `build/bin/` (or whichever directory you configure).
+* Executables are Google Benchmark binaries (the server verifies via `--benchmark_list_tests`).
+
+---
+
+## Repository tree
+
+```
+your-repo/
+├─ README.md
+├─ .gitignore
+├─ benchconfig.yaml
+├─ CMakeLists.txt
+├─ cmake/
+│  └─ BenchUtils.cmake
+├─ benchmarks/
+│  ├─ CMakeLists.txt
+│  └─ (your benchmarks live here, one dir per benchmark)
+└─ webserver/
+   ├─ requirements.txt
+   ├─ app.py
+   ├─ benchrunner.py
+   ├─ storage.py
+   └─ static/
+      ├─ index.html
+      ├─ styles.css
+      └─ app.js
+```
+
+---
+
+## Files (copy/paste these exactly)
+
+### `README.md`
+
+````markdown
+# BenchHub: C++ Google Benchmark + Web UI
+
+A disciplined way to collect, run, and visualize your C++ Google Benchmark suites with minimal friction.
+
+## What you get
+
+- **Conventions over chaos:** A small CMake utility (`cmake/BenchUtils.cmake`) so each benchmark is defined in one line:  
+  `define_benchmark(NAME cache_thrash SOURCES cache_thrash.cpp)`
+- **Unified build output:** All executables go to `build/bin/` (configurable in `benchconfig.yaml`).
+- **Web UI + API:** Discover, build, run, and visualize results in the browser. Charts powered by Chart.js.
+
+## Quick start
+
+### 0) Prereqs
+
+- CMake ≥ 3.20
+- A compiler (Clang, GCC, or MSVC)
+- (Optional) Ninja
+- Python ≥ 3.10
+
+### 1) Create a virtual environment and install the web server deps
+
+```bash
+python -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -r webserver/requirements.txt
+````
+
+### 2) Configure your build preferences
+
+Edit `benchconfig.yaml` to taste:
+
+```yaml
+build_dir: build
+binary_dir: build/bin
+cmake_generator: Ninja          # or "Unix Makefiles" / "NMake Makefiles"
+cmake_build_type: Release
+additional_cmake_args: []       # e.g. ["-DCMAKE_CXX_COMPILER=clang++"]
+default_run_options:
+  time_unit: ns
+  repetitions: 1
+  iterations: null
+  min_time: null
+  threads: null
+```
+
+### 3) Add your benchmarks
+
+Create subdirectories under `benchmarks/`. Each has its own `CMakeLists.txt`. Example:
+
+```
+benchmarks/
+└─ sort_speed/
+   ├─ CMakeLists.txt
+   └─ sort_speed.cpp
+```
+
+**CMakeLists.txt** (example):
+
+```cmake
+# benchmarks/sort_speed/CMakeLists.txt
+define_benchmark(
+  NAME sort_speed
+  SOURCES sort_speed.cpp
+)
+```
+
+**sort\_speed.cpp** (example):
+
+```cpp
+#include <benchmark/benchmark.h>
+#include <algorithm>
+#include <random>
+#include <vector>
+
+static void BM_SortVector(benchmark::State& state) {
+    std::vector<int> data(state.range(0));
+    std::mt19937 rng(123);
+    for (auto _ : state) {
+        std::generate(data.begin(), data.end(), [&]{ return static_cast<int>(rng()); });
+        std::sort(data.begin(), data.end());
+        benchmark::DoNotOptimize(data.data());
+        benchmark::ClobberMemory();
+    }
+}
+BENCHMARK(BM_SortVector)->Range(1<<10, 1<<20);
+
+BENCHMARK_MAIN();
+```
+
+### 4) Build from the CLI (optional; the UI can also build)
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+```
+
+Executables appear in `build/bin/`.
+
+### 5) Run the web server
+
+```bash
+uvicorn webserver.app:app --reload
+```
+
+Open [http://127.0.0.1:8000/](http://127.0.0.1:8000/) (or the URL uvicorn prints).
+
+* The UI will discover executables in `build/bin/`.
+* You can press **Build All** from the UI to configure & build via CMake.
+* Select benchmarks, tweak options (filters, repetitions, threads, etc.), and **Run**.
+* Results are saved to `webserver/results/` and listed under **History**.
+
+## Notes
+
+* Google Benchmark is consumed either from your system or via FetchContent fallback (see `cmake/BenchUtils.cmake`).
+* Executable discovery is filesystem-based and verified via `--benchmark_list_tests`.
+* On Windows, `.exe` suffix is handled automatically.
+* Output graphs prefer aggregate `mean` if provided; otherwise raw measurements.
+
+## License
+
+Do whatever you want. Attribution appreciated.
+
+````
+
+---
+
+### `.gitignore`
+
+```gitignore
+# Build and tooling
+build/
+CMakeFiles/
+CMakeCache.txt
+*.ninja
+*.sln
+*.vcxproj*
+compile_commands.json
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Webserver results
+webserver/results/
+
+# OS cruft
+.DS_Store
+Thumbs.db
+````
+
+---
+
+### `benchconfig.yaml`
+
+```yaml
+build_dir: build
+binary_dir: build/bin
+cmake_generator: Ninja
+cmake_build_type: Release
+additional_cmake_args: []
+default_run_options:
+  # Google Benchmark CLI defaults you can override in the UI:
+  time_unit: ns          # one of: ns, us, ms, s
+  repetitions: 1         # int or null
+  iterations: null       # int or null
+  min_time: null         # float seconds or null
+  threads: null          # int or null
+```
+
+---
+
+### `CMakeLists.txt`
+
+```cmake
+cmake_minimum_required(VERSION 3.20)
+project(BenchHub LANGUAGES CXX)
+
+# Default standard; feel free to bump.
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# Include our helper utilities
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake")
+include(BenchUtils)
+
+# Add benchmarks (auto-adds any subdir with a CMakeLists.txt)
+add_subdirectory(benchmarks EXCLUDE_FROM_ALL)
+```
+
+---
+
+### `cmake/BenchUtils.cmake`
+
+```cmake
+include(FetchContent)
+
+# Try system package first (friendly to package managers / vcpkg / conan)
+find_package(benchmark QUIET)
+
+if (NOT benchmark_FOUND)
+  # Fallback: FetchContent Google Benchmark
+  message(STATUS "Google Benchmark not found; fetching via FetchContent...")
+  set(BENCHMARK_ENABLE_TESTING OFF CACHE BOOL "Disable Google Benchmark self-tests" FORCE)
+  set(BENCHMARK_ENABLE_GTEST_TESTS OFF CACHE BOOL "Disable Google Benchmark gtest tests" FORCE)
+  FetchContent_Declare(
+    googlebenchmark
+    GIT_REPOSITORY https://github.com/google/benchmark.git
+    GIT_TAG v1.8.4
+  )
+  FetchContent_MakeAvailable(googlebenchmark)
+  add_library(benchmark::benchmark ALIAS benchmark)
+endif()
+
+# Helper to define a benchmark with sane defaults.
+function(define_benchmark)
+  set(oneValueArgs NAME)
+  set(multiValueArgs SOURCES)
+  cmake_parse_arguments(DB "" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
+
+  if(NOT DB_NAME)
+    message(FATAL_ERROR "define_benchmark: NAME is required")
+  endif()
+  if(NOT DB_SOURCES)
+    message(FATAL_ERROR "define_benchmark: SOURCES is required")
+  endif()
+
+  add_executable(${DB_NAME} ${DB_SOURCES})
+  target_link_libraries(${DB_NAME} PRIVATE benchmark::benchmark)
+
+  if (MSVC)
+    target_compile_options(${DB_NAME} PRIVATE /O2 /DNOMINMAX)
+  else()
+    target_compile_options(${DB_NAME} PRIVATE -O3 -march=native)
+    # pthread required by GBM on many platforms
+    find_package(Threads REQUIRED)
+    target_link_libraries(${DB_NAME} PRIVATE Threads::Threads)
+  endif()
+
+  # Put all executables into a unified bin directory
+  set_target_properties(${DB_NAME} PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+  )
+endfunction()
+```
+
+---
+
+### `benchmarks/CMakeLists.txt`
+
+```cmake
+# Auto add any subdirectory that contains a CMakeLists.txt
+file(GLOB CHILD_DIRS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/*")
+
+foreach(CHILD IN LISTS CHILD_DIRS)
+  if (IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/${CHILD}")
+    if (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${CHILD}/CMakeLists.txt")
+      add_subdirectory("${CHILD}")
+    endif()
+  endif()
+endforeach()
+```
+
+*(You don’t need to put anything else here. Each benchmark directory just includes a tiny `CMakeLists.txt` calling `define_benchmark`.)*
+
+---
+
+### `webserver/requirements.txt`
+
+```txt
+fastapi>=0.110
+uvicorn[standard]>=0.22
+pydantic>=2.5
+orjson>=3.9
+PyYAML>=6.0
+```
+
+---
+
+### `webserver/storage.py`
+
+```python
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass, asdict
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+
+RESULTS_DIR_NAME = "results"
+HISTORY_FILE_NAME = "history.jsonl"
+
+
+@dataclass
+class RunMetadata:
+    run_id: str
+    timestamp_unix: float
+    selected_binaries: List[str]
+    run_options: Dict[str, Any]
+    note: Optional[str] = None
+
+
+class Storage:
+    def __init__(self, webserver_dir: Path):
+        self.webserver_dir = webserver_dir
+        self.results_dir = self.webserver_dir / RESULTS_DIR_NAME
+        self.results_dir.mkdir(parents=True, exist_ok=True)
+        self.history_file = self.results_dir / HISTORY_FILE_NAME
+        if not self.history_file.exists():
+            self.history_file.touch()
+
+    def new_run_id(self) -> str:
+        # human-readable, stable, unique enough for local use
+        t = time.localtime()
+        timestamp_str = time.strftime("%Y%m%d_%H%M%S", t)
+        millis = int((time.time() - int(time.time())) * 1000)
+        return f"{timestamp_str}_{millis:03d}"
+
+    def save_metadata(self, meta: RunMetadata) -> None:
+        with self.history_file.open("a", encoding="utf-8") as fp:
+            fp.write(json.dumps(asdict(meta)) + "\n")
+
+    def list_history(self, limit: int = 200) -> List[Dict[str, Any]]:
+        lines = []
+        with self.history_file.open("r", encoding="utf-8") as fp:
+            for line in fp:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    lines.append(json.loads(line))
+                except Exception:
+                    continue
+        # newest first
+        lines.sort(key=lambda r: r.get("timestamp_unix", 0.0), reverse=True)
+        return lines[:limit]
+
+    def result_file_for(self, run_id: str, binary_name: str) -> Path:
+        # One JSON per binary per run
+        safe_binary = binary_name.replace("/", "_")
+        return self.results_dir / f"{run_id}__{safe_binary}.json"
+
+    def save_result_json(self, run_id: str, binary_name: str, data: Dict[str, Any]) -> Path:
+        path = self.result_file_for(run_id, binary_name)
+        with path.open("w", encoding="utf-8") as fp:
+            json.dump(data, fp, ensure_ascii=False, indent=2)
+        return path
+
+    def load_run_results(self, run_id: str) -> Dict[str, Any]:
+        # aggregate all result files for run_id
+        aggregated: Dict[str, Any] = {"run_id": run_id, "binaries": []}
+        for path in self.results_dir.glob(f"{run_id}__*.json"):
+            try:
+                with path.open("r", encoding="utf-8") as fp:
+                    payload = json.load(fp)
+                aggregated["binaries"].append(payload)
+            except Exception:
+                continue
+        return aggregated
+
+    def list_runs_with_files(self) -> List[str]:
+        # useful helper to debug: lists run_ids that have files present
+        run_ids = set()
+        for path in self.results_dir.glob(f"*__*.json"):
+            prefix = path.name.split("__", 1)[0]
+            run_ids.add(prefix)
+        return sorted(run_ids, reverse=True)
+```
+
+---
+
+### `webserver/benchrunner.py`
+
+```python
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import yaml
+
+from .storage import Storage, RunMetadata
+
+
+DEFAULT_CONFIG = {
+    "build_dir": "build",
+    "binary_dir": "build/bin",
+    "cmake_generator": "Ninja",
+    "cmake_build_type": "Release",
+    "additional_cmake_args": [],
+    "default_run_options": {
+        "time_unit": "ns",
+        "repetitions": 1,
+        "iterations": None,
+        "min_time": None,
+        "threads": None,
+    },
+}
+
+
+@dataclass
+class RepositoryConfig:
+    root_dir: Path
+    build_dir: Path
+    binary_dir: Path
+    cmake_generator: str
+    cmake_build_type: str
+    additional_cmake_args: List[str]
+    default_run_options: Dict[str, Any]
+
+    @staticmethod
+    def load_from_root(root_dir: Path) -> "RepositoryConfig":
+        config_path = root_dir / "benchconfig.yaml"
+        if config_path.exists():
+            with config_path.open("r", encoding="utf-8") as fp:
+                raw = yaml.safe_load(fp) or {}
+        else:
+            raw = {}
+
+        merged = DEFAULT_CONFIG.copy()
+        for k, v in raw.items():
+            merged[k] = v if v is not None else merged.get(k)
+
+        build_dir = root_dir / merged["build_dir"]
+        binary_dir = root_dir / merged["binary_dir"]
+        return RepositoryConfig(
+            root_dir=root_dir,
+            build_dir=build_dir,
+            binary_dir=binary_dir,
+            cmake_generator=merged["cmake_generator"],
+            cmake_build_type=merged["cmake_build_type"],
+            additional_cmake_args=list(merged.get("additional_cmake_args", [])),
+            default_run_options=dict(merged.get("default_run_options", {})),
+        )
+
+
+def is_executable(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    if sys.platform.startswith("win"):
+        return path.suffix.lower() == ".exe"
+    return os.access(str(path), os.X_OK)
+
+
+def run_subprocess(command: List[str], work_dir: Path, timeout_seconds: Optional[int] = None) -> Tuple[int, str, str]:
+    proc = subprocess.Popen(
+        command,
+        cwd=str(work_dir),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_seconds)
+        return proc.returncode, stdout, stderr
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        stdout, stderr = proc.communicate()
+        return -1, stdout, f"TIMEOUT after {timeout_seconds}s\n{stderr}"
+
+
+class BenchRunner:
+    def __init__(self, repo_root: Path):
+        self.repo_root = repo_root.resolve()
+        self.config = RepositoryConfig.load_from_root(self.repo_root)
+        self.storage = Storage(self.repo_root / "webserver")
+
+    # ---------- Build / Discovery ----------
+
+    def cmake_configure(self) -> Tuple[bool, str]:
+        self.config.build_dir.mkdir(parents=True, exist_ok=True)
+        generator = self.config.cmake_generator
+        build_type = self.config.cmake_build_type
+        cmd = [
+            "cmake",
+            "-S", str(self.repo_root),
+            "-B", str(self.config.build_dir),
+            "-G", generator,
+            f"-DCMAKE_BUILD_TYPE={build_type}",
+        ] + list(self.config.additional_cmake_args)
+
+        code, out, err = run_subprocess(cmd, self.repo_root, timeout_seconds=60 * 30)
+        ok = (code == 0)
+        return ok, out + ("\n" + err if err else "")
+
+    def cmake_build(self, target: Optional[str] = None) -> Tuple[bool, str]:
+        cmd = [
+            "cmake", "--build", str(self.config.build_dir),
+            "--parallel"
+        ]
+        if target:
+            cmd += ["--target", target]
+        code, out, err = run_subprocess(cmd, self.repo_root, timeout_seconds=60 * 60)
+        ok = (code == 0)
+        return ok, out + ("\n" + err if err else "")
+
+    def build_all(self) -> Tuple[bool, str]:
+        ok_cfg, msg_cfg = self.cmake_configure()
+        if not ok_cfg:
+            return False, f"[CONFIGURE FAILED]\n{msg_cfg}"
+        ok_bld, msg_bld = self.cmake_build()
+        return ok_bld, (msg_cfg + "\n\n" + msg_bld)
+
+    def discover_binaries(self) -> List[Dict[str, Any]]:
+        binaries: List[Dict[str, Any]] = []
+        bin_dir = self.config.binary_dir
+        if not bin_dir.exists():
+            return []
+
+        for entry in sorted(bin_dir.iterdir()):
+            if is_executable(entry):
+                # Verify it's a Google Benchmark binary
+                code, out, err = run_subprocess([str(entry), "--benchmark_list_tests"], bin_dir, timeout_seconds=10)
+                if code == 0 and out.strip():
+                    binaries.append({
+                        "name": entry.stem,
+                        "path": str(entry.resolve()),
+                        "dir": str(entry.parent.resolve()),
+                        "verified_google_benchmark": True,
+                    })
+        return binaries
+
+    # ---------- Run ----------
+
+    def _build_gbench_args(self, run_options: Dict[str, Any]) -> List[str]:
+        args: List[str] = ["--benchmark_out_format=json"]  # we'll capture stdout JSON too
+        # Optional knobs
+        if run_options.get("filter"):
+            args.append(f"--benchmark_filter={run_options['filter']}")
+        time_unit = run_options.get("time_unit")
+        if time_unit:
+            args.append(f"--benchmark_time_unit={time_unit}")
+        repetitions = run_options.get("repetitions")
+        if repetitions:
+            args.append(f"--benchmark_repetitions={int(repetitions)}")
+        iterations = run_options.get("iterations")
+        if iterations:
+            args.append(f"--benchmark_iterations={int(iterations)}")
+        min_time = run_options.get("min_time")
+        if min_time:
+            args.append(f"--benchmark_min_time={float(min_time)}")
+        threads = run_options.get("threads")
+        if threads:
+            args.append(f"--benchmark_threads={int(threads)}")
+
+        # Keep console tidy, and JSON dense for speed
+        args.append("--benchmark_counters_tabular=true")
+        args.append("--benchmark_color=false")
+        return args
+
+    def _prefer_aggregates(self, bench_entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """
+        Prefer 'mean' aggregates if present; otherwise pass through raw entries.
+        Google Benchmark includes aggregates as separate entries with 'aggregate_name'.
+        """
+        have_aggregates = any("aggregate_name" in b for b in bench_entries)
+        if not have_aggregates:
+            return bench_entries
+
+        # keep only aggregates; prefer 'mean', fall back to any
+        preferred: List[Dict[str, Any]] = []
+        by_name: Dict[str, List[Dict[str, Any]]] = {}
+        for b in bench_entries:
+            base_name = b.get("name", "")
+            by_name.setdefault(base_name, []).append(b)
+
+        # Actually, aggregates carry their own names (often with '/mean' or aggregate_name field)
+        # We'll just filter globally instead:
+        means = [b for b in bench_entries if b.get("aggregate_name") == "mean"]
+        if means:
+            return means
+
+        aggregates = [b for b in bench_entries if "aggregate_name" in b]
+        return aggregates if aggregates else bench_entries
+
+    def run_binaries(self, selected_binary_names: List[str], run_options: Dict[str, Any]) -> Dict[str, Any]:
+        # Merge defaults
+        effective_options = dict(self.config.default_run_options)
+        effective_options.update({k: v for k, v in run_options.items() if v is not None})
+
+        discovered = self.discover_binaries()
+        name_to_meta = {b["name"]: b for b in discovered}
+        missing = [n for n in selected_binary_names if n not in name_to_meta]
+        if missing:
+            return {"error": f"Requested binaries not found: {missing}"}
+
+        run_id = self.storage.new_run_id()
+        metadata = RunMetadata(
+            run_id=run_id,
+            timestamp_unix=time.time(),
+            selected_binaries=selected_binary_names,
+            run_options=effective_options,
+        )
+        self.storage.save_metadata(metadata)
+
+        results_payload = {
+            "run_id": run_id,
+            "timestamp_unix": metadata.timestamp_unix,
+            "selected_binaries": selected_binary_names,
+            "options": effective_options,
+            "binaries": [],
+        }
+
+        for binary_name in selected_binary_names:
+            meta = name_to_meta[binary_name]
+            exec_path = Path(meta["path"])
+            args = self._build_gbench_args(effective_options)
+
+            # We'll capture JSON from stdout, but also save it per-binary
+            cmd = [str(exec_path)] + args + ["--benchmark_format=json"]
+            code, out, err = run_subprocess(cmd, exec_path.parent, timeout_seconds=60 * 60)
+
+            if code != 0:
+                results_payload["binaries"].append({
+                    "binary": binary_name,
+                    "error": f"Non-zero exit ({code}). Stderr:\n{err}",
+                })
+                continue
+
+            try:
+                parsed = json.loads(out)
+            except json.JSONDecodeError:
+                # Try to salvage by stripping non-JSON noise
+                cleaned = out[out.find("{") : out.rfind("}") + 1]
+                parsed = json.loads(cleaned)
+
+            # Normalize to prefer aggregates for visualization
+            if isinstance(parsed, dict) and "benchmarks" in parsed:
+                parsed["benchmarks"] = self._prefer_aggregates(parsed["benchmarks"])
+
+            # Persist raw parsed result per-binary for this run
+            self.storage.save_result_json(run_id, binary_name, {
+                "binary": binary_name,
+                "path": str(exec_path),
+                "result": parsed,
+            })
+
+            results_payload["binaries"].append({
+                "binary": binary_name,
+                "path": str(exec_path),
+                "result": parsed,
+            })
+
+        return results_payload
+```
+
+---
+
+### `webserver/app.py`
+
+```python
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .benchrunner import BenchRunner, RepositoryConfig
+from .storage import Storage
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+WEB_DIR = REPO_ROOT / "webserver"
+STATIC_DIR = WEB_DIR / "static"
+
+app = FastAPI(title="BenchHub")
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR), html=False), name="static")
+
+runner = BenchRunner(REPO_ROOT)
+storage = runner.storage
+
+
+# --------- Models ---------
+
+class BuildResponse(BaseModel):
+    success: bool
+    message: str
+
+
+class RunOptions(BaseModel):
+    filter: Optional[str] = None
+    time_unit: Optional[str] = None     # ns, us, ms, s
+    repetitions: Optional[int] = None
+    iterations: Optional[int] = None
+    min_time: Optional[float] = None
+    threads: Optional[int] = None
+
+
+class RunRequest(BaseModel):
+    binary_names: List[str] = Field(default_factory=list)
+    run_options: RunOptions = RunOptions()
+
+
+# --------- Routes ---------
+
+@app.get("/")
+def root() -> FileResponse:
+    return FileResponse(str(STATIC_DIR / "index.html"))
+
+@app.get("/api/config")
+def get_config() -> Dict[str, Any]:
+    cfg = runner.config
+    return {
+        "root_dir": str(cfg.root_dir),
+        "build_dir": str(cfg.build_dir),
+        "binary_dir": str(cfg.binary_dir),
+        "cmake_generator": cfg.cmake_generator,
+        "cmake_build_type": cfg.cmake_build_type,
+        "additional_cmake_args": cfg.additional_cmake_args,
+        "default_run_options": cfg.default_run_options,
+    }
+
+@app.get("/api/benchmarks")
+def list_benchmarks() -> Dict[str, Any]:
+    bins = runner.discover_binaries()
+    return {"binaries": bins}
+
+@app.post("/api/build", response_model=BuildResponse)
+def build_all() -> BuildResponse:
+    ok, msg = runner.build_all()
+    return BuildResponse(success=ok, message=msg)
+
+@app.post("/api/run")
+def run_benchmarks(req: RunRequest) -> JSONResponse:
+    selected = req.binary_names
+    if not selected:
+        # If nothing provided, run all discovered
+        selected = [b["name"] for b in runner.discover_binaries()]
+    payload = runner.run_binaries(selected, req.run_options.dict())
+    if "error" in payload:
+        raise HTTPException(status_code=400, detail=payload["error"])
+    return JSONResponse(payload)
+
+@app.get("/api/history")
+def history() -> Dict[str, Any]:
+    return {"history": storage.list_history(limit=500)}
+
+@app.get("/api/results/{run_id}")
+def load_results(run_id: str) -> Dict[str, Any]:
+    agg = storage.load_run_results(run_id)
+    if not agg.get("binaries"):
+        raise HTTPException(status_code=404, detail=f"No results for run_id={run_id}")
+    return agg
+```
+
+---
+
+### `webserver/static/index.html`
+
+```html
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>BenchHub</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+</head>
+<body>
+  <header>
+    <h1>BenchHub</h1>
+    <div id="config-summary"></div>
+  </header>
+
+  <main>
+    <section class="panel">
+      <div class="panel-header">
+        <h2>Benchmarks</h2>
+        <div class="actions">
+          <button id="btn-refresh">Refresh</button>
+          <button id="btn-build">Build All</button>
+          <button id="btn-select-all">Select All</button>
+          <button id="btn-clear-all">Clear</button>
+          <button id="btn-run">Run Selected</button>
+        </div>
+      </div>
+      <div id="bench-list" class="bench-list"></div>
+
+      <div class="panel-subsection">
+        <h3>Run Options</h3>
+        <div class="options-grid">
+          <label>Filter (regex)
+            <input type="text" id="opt-filter" placeholder="e.g. BM_SortVector/.*">
+          </label>
+          <label>Time unit
+            <select id="opt-time-unit">
+              <option value="">(default)</option>
+              <option value="ns">ns</option>
+              <option value="us">us</option>
+              <option value="ms">ms</option>
+              <option value="s">s</option>
+            </select>
+          </label>
+          <label>Repetitions
+            <input type="number" id="opt-repetitions" min="1" step="1" placeholder="1">
+          </label>
+          <label>Iterations
+            <input type="number" id="opt-iterations" min="1" step="1" placeholder="">
+          </label>
+          <label>Min time (s)
+            <input type="number" id="opt-min-time" min="0" step="0.01" placeholder="">
+          </label>
+          <label>Threads
+            <input type="number" id="opt-threads" min="1" step="1" placeholder="">
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-header">
+        <h2>Results</h2>
+      </div>
+      <div id="results-container">
+        <canvas id="chart-times"></canvas>
+        <div id="results-table"></div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-header">
+        <h2>History</h2>
+        <button id="btn-refresh-history">Refresh History</button>
+      </div>
+      <div id="history-list"></div>
+    </section>
+  </main>
+
+  <footer>
+    <span>Built with FastAPI + Chart.js • Local runner • Keep experiments honest.</span>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
+```
+
+---
+
+### `webserver/static/styles.css`
+
+```css
+:root {
+  --bg: #101317;
+  --panel: #161a20;
+  --text: #e8eef3;
+  --muted: #a3b0bf;
+  --accent: #6fd3ff;
+  --border: #232a34;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial, "Apple Color Emoji", "Segoe UI Emoji";
+  background: var(--bg);
+  color: var(--text);
+}
+
+header, footer {
+  padding: 16px 24px;
+  border-bottom: 1px solid var(--border);
+}
+
+footer {
+  border-top: 1px solid var(--border);
+  border-bottom: none;
+  color: var(--muted);
+}
+
+h1, h2, h3 { margin: 0; }
+
+main {
+  padding: 20px;
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 16px;
+  max-width: 1200px;
+  margin: 0 auto;
+}
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 16px;
+}
+
+.panel-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.actions button {
+  margin-left: 8px;
+}
+
+button {
+  background: #232a34;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 12px;
+  cursor: pointer;
+}
+button:hover { background: #2b3441; }
+
+.bench-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 10px;
+}
+
+.bench-item {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px;
+  background: #12161b;
+}
+
+.bench-item .path {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.options-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+}
+.options-grid label {
+  display: grid;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 14px;
+}
+.options-grid input, .options-grid select {
+  background: #0d1116;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px;
+}
+
+#results-table table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 12px;
+}
+#results-table th, #results-table td {
+  text-align: left;
+  padding: 8px;
+  border-bottom: 1px solid var(--border);
+}
+#results-table th {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.history-item {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px;
+  margin-bottom: 8px;
+  background: #12161b;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.history-item .info {
+  color: var(--muted);
+  font-size: 14px;
+}
+```
+
+---
+
+### `webserver/static/app.js`
+
+```javascript
+const dom = {
+  configSummary: document.getElementById('config-summary'),
+  benchList: document.getElementById('bench-list'),
+  btnRefresh: document.getElementById('btn-refresh'),
+  btnBuild: document.getElementById('btn-build'),
+  btnSelectAll: document.getElementById('btn-select-all'),
+  btnClearAll: document.getElementById('btn-clear-all'),
+  btnRun: document.getElementById('btn-run'),
+  optFilter: document.getElementById('opt-filter'),
+  optTimeUnit: document.getElementById('opt-time-unit'),
+  optRepetitions: document.getElementById('opt-repetitions'),
+  optIterations: document.getElementById('opt-iterations'),
+  optMinTime: document.getElementById('opt-min-time'),
+  optThreads: document.getElementById('opt-threads'),
+  resultsContainer: document.getElementById('results-container'),
+  resultsTable: document.getElementById('results-table'),
+  historyList: document.getElementById('history-list'),
+  btnRefreshHistory: document.getElementById('btn-refresh-history'),
+  chartCanvas: document.getElementById('chart-times'),
+};
+
+let discoveredBinaries = [];
+let chartInstance = null;
+
+
+function formatConfigSummary(cfg) {
+  return `
+    <div>
+      <strong>Build dir:</strong> ${cfg.build_dir} &nbsp; 
+      <strong>Bin dir:</strong> ${cfg.binary_dir} &nbsp; 
+      <strong>Generator:</strong> ${cfg.cmake_generator} &nbsp; 
+      <strong>Type:</strong> ${cfg.cmake_build_type}
+    </div>
+  `;
+}
+
+async function fetchJSON(url, options = {}) {
+  const res = await fetch(url, options);
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`${res.status} ${res.statusText} :: ${text}`);
+  }
+  return res.json();
+}
+
+function renderBenchList(binaries) {
+  dom.benchList.innerHTML = '';
+  binaries.forEach(bin => {
+    const id = `bench-${bin.name}`;
+    const el = document.createElement('div');
+    el.className = 'bench-item';
+    el.innerHTML = `
+      <label style="display:flex;align-items:center;gap:8px;">
+        <input type="checkbox" id="${id}" data-name="${bin.name}">
+        <strong>${bin.name}</strong>
+      </label>
+      <div class="path">${bin.path}</div>
+    `;
+    dom.benchList.appendChild(el);
+  });
+}
+
+function selectedBinaryNames() {
+  const inputs = dom.benchList.querySelectorAll('input[type=checkbox]');
+  const names = [];
+  inputs.forEach(i => { if (i.checked) names.push(i.dataset.name); });
+  return names;
+}
+
+function setAllSelections(checked) {
+  const inputs = dom.benchList.querySelectorAll('input[type=checkbox]');
+  inputs.forEach(i => { i.checked = checked; });
+}
+
+function collectRunOptions() {
+  const valOrNull = v => (v === '' || v === null ? null : v);
+
+  return {
+    filter: valOrNull(dom.optFilter.value),
+    time_unit: valOrNull(dom.optTimeUnit.value),
+    repetitions: valOrNull(dom.optRepetitions.value ? parseInt(dom.optRepetitions.value, 10) : null),
+    iterations: valOrNull(dom.optIterations.value ? parseInt(dom.optIterations.value, 10) : null),
+    min_time: valOrNull(dom.optMinTime.value ? parseFloat(dom.optMinTime.value) : null),
+    threads: valOrNull(dom.optThreads.value ? parseInt(dom.optThreads.value, 10) : null),
+  };
+}
+
+function nanosToNice(value, unit) {
+  // value is whatever GBM reports in the chosen unit; show consistently with suffix
+  return { value, unit };
+}
+
+function extractFlatRows(resultPayload) {
+  // resultPayload: { run_id, binaries: [ { binary, result: { benchmarks: [ ... ] } } ] }
+  const rows = [];
+  const runId = resultPayload.run_id;
+  const binaries = resultPayload.binaries || [];
+  binaries.forEach(b => {
+    if (!b.result || !b.result.benchmarks) {
+      if (b.error) {
+        rows.push({
+          run_id: runId,
+          binary: b.binary,
+          bench_name: '(error)',
+          cpu_time: null,
+          real_time: null,
+          time_unit: null,
+          error: b.error,
+        });
+      }
+      return;
+    }
+    b.result.benchmarks.forEach(entry => {
+      rows.push({
+        run_id: runId,
+        binary: b.binary,
+        bench_name: entry.name || '(unnamed)',
+        cpu_time: entry.cpu_time ?? null,
+        real_time: entry.real_time ?? null,
+        time_unit: entry.time_unit ?? null,
+        iterations: entry.iterations ?? null,
+        bytes_per_second: entry.bytes_per_second ?? null,
+        items_per_second: entry.items_per_second ?? null,
+        aggregate_name: entry.aggregate_name ?? null,
+      });
+    });
+  });
+  return rows;
+}
+
+function renderTable(rows) {
+  if (rows.length === 0) {
+    dom.resultsTable.innerHTML = '<em>No results yet.</em>';
+    return;
+  }
+  const headers = ['Binary', 'Benchmark', 'Real time', 'CPU time', 'Unit', 'Iterations', 'Items/s', 'Bytes/s', 'Aggregate'];
+  const htmlRows = rows.map(r => `
+    <tr>
+      <td>${r.binary}</td>
+      <td>${r.bench_name}</td>
+      <td>${r.real_time ?? ''}</td>
+      <td>${r.cpu_time ?? ''}</td>
+      <td>${r.time_unit ?? ''}</td>
+      <td>${r.iterations ?? ''}</td>
+      <td>${r.items_per_second ?? ''}</td>
+      <td>${r.bytes_per_second ?? ''}</td>
+      <td>${r.aggregate_name ?? ''}</td>
+    </tr>
+  `).join('');
+
+  dom.resultsTable.innerHTML = `
+    <table>
+      <thead><tr>${headers.map(h => `<th>${h}</th>`).join('')}</tr></thead>
+      <tbody>${htmlRows}</tbody>
+    </table>
+  `;
+}
+
+function renderChart(rows) {
+  const ctx = dom.chartCanvas.getContext('2d');
+  if (chartInstance) {
+    chartInstance.destroy();
+  }
+
+  // Group by binary
+  const labels = [];
+  const values = [];
+  rows.forEach(r => {
+    labels.push(`${r.binary} :: ${r.bench_name}`);
+    values.push(r.real_time ?? r.cpu_time ?? 0);
+  });
+
+  chartInstance = new Chart(ctx, {
+    type: 'bar',
+    data: {
+      labels,
+      datasets: [{
+        label: 'Time (reported unit per GBM)',
+        data: values,
+      }]
+    },
+  });
+}
+
+async function refreshConfig() {
+  const cfg = await fetchJSON('/api/config');
+  dom.configSummary.innerHTML = formatConfigSummary(cfg);
+}
+
+async function refreshBenchmarks() {
+  const data = await fetchJSON('/api/benchmarks');
+  discoveredBinaries = data.binaries || [];
+  renderBenchList(discoveredBinaries);
+}
+
+async function doBuildAll() {
+  dom.btnBuild.disabled = true;
+  dom.btnBuild.textContent = 'Building...';
+  try {
+    const res = await fetchJSON('/api/build', { method: 'POST' });
+    alert((res.success ? 'Build OK' : 'Build FAILED') + '\n\n' + res.message.slice(-2000));
+  } catch (e) {
+    alert('Build error: ' + e.message);
+  } finally {
+    dom.btnBuild.disabled = false;
+    dom.btnBuild.textContent = 'Build All';
+    await refreshBenchmarks();
+  }
+}
+
+async function runSelected() {
+  const names = selectedBinaryNames();
+  const run_options = collectRunOptions();
+
+  dom.btnRun.disabled = true;
+  dom.btnRun.textContent = 'Running...';
+
+  try {
+    const payload = await fetchJSON('/api/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ binary_names: names, run_options })
+    });
+    const rows = extractFlatRows(payload);
+    renderTable(rows);
+    renderChart(rows);
+    await refreshHistory();
+  } catch (e) {
+    alert('Run error: ' + e.message);
+  } finally {
+    dom.btnRun.disabled = false;
+    dom.btnRun.textContent = 'Run Selected';
+  }
+}
+
+async function refreshHistory() {
+  const data = await fetchJSON('/api/history');
+  const history = data.history || [];
+  dom.historyList.innerHTML = '';
+  history.forEach(h => {
+    const el = document.createElement('div');
+    const ts = new Date(h.timestamp_unix * 1000).toLocaleString();
+    const bins = (h.selected_binaries || []).join(', ');
+    el.className = 'history-item';
+    el.innerHTML = `
+      <div class="info">
+        <strong>${h.run_id}</strong> • ${ts}<br>
+        <span>${bins}</span>
+      </div>
+      <div>
+        <button data-runid="${h.run_id}" class="btn-load">Load</button>
+      </div>
+    `;
+    dom.historyList.appendChild(el);
+  });
+
+  dom.historyList.querySelectorAll('.btn-load').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const runId = btn.dataset.runid;
+      try {
+        const res = await fetchJSON(`/api/results/${runId}`);
+        const rows = extractFlatRows(res);
+        renderTable(rows);
+        renderChart(rows);
+      } catch (e) {
+        alert('Load error: ' + e.message);
+      }
+    });
+  });
+}
+
+// Wire events
+dom.btnRefresh.addEventListener('click', refreshBenchmarks);
+dom.btnBuild.addEventListener('click', doBuildAll);
+dom.btnSelectAll.addEventListener('click', () => setAllSelections(true));
+dom.btnClearAll.addEventListener('click', () => setAllSelections(false));
+dom.btnRun.addEventListener('click', runSelected);
+dom.btnRefreshHistory.addEventListener('click', refreshHistory);
+
+// Initial load
+(async function init() {
+  await refreshConfig();
+  await refreshBenchmarks();
+  await refreshHistory();
+})();
+```
+
+---
+
+## How the pieces click together
+
+* **Discovery:** The server scans `binary_dir` (default `build/bin`) for executables. It runs each with `--benchmark_list_tests` to confirm it is a Google Benchmark binary. That keeps the list clean.
+* **Building:** The UI’s **Build All** sends `POST /api/build`. That runs `cmake -S . -B <build_dir>` and then `cmake --build <build_dir> --parallel`. Targets from all subdirectories under `benchmarks/` are included automatically by `benchmarks/CMakeLists.txt`.
+* **Running:** The UI’s **Run Selected** calls `POST /api/run` with optional knobs (filter, time\_unit, repetitions, iterations, min\_time, threads). The backend executes each binary with appropriate flags (e.g., `--benchmark_time_unit=ms`, `--benchmark_repetitions=10`) and **captures JSON** from stdout. Each binary’s results get persisted to `webserver/results/<run_id>__<binary>.json`.
+* **Visualization:** The UI flattens results, prefers `aggregate_name == "mean"` when present, and renders a bar chart plus a table. You can load past runs from **History**.
+
+---
+
+## Minimal benchmark example (sanity check)
+
+If you want to confirm end-to-end quickly, drop this into `benchmarks/example/CMakeLists.txt`:
+
+```cmake
+define_benchmark(
+  NAME example_bench
+  SOURCES example.cpp
+)
+```
+
+and `benchmarks/example/example.cpp`:
+
+```cpp
+#include <benchmark/benchmark.h>
+#include <cmath>
+
+static void BM_Sin(benchmark::State& state) {
+    double x = 0.123;
+    for (auto _ : state) {
+        x = std::sin(x);
+        benchmark::DoNotOptimize(x);
+    }
+}
+BENCHMARK(BM_Sin);
+
+BENCHMARK_MAIN();
+```
+
+Then build from the UI or CLI, run from the UI, and you should see data appear.
+
+---
+
+## Customization hooks
+
+* Want different binary directory? Change `binary_dir` in `benchconfig.yaml`.
+* Need specialized CMake flags? Add them to `additional_cmake_args` (e.g. `-DCMAKE_CXX_COMPILER=clang++`).
+* Want to add CPU pinning or environment controls? Wrap `run_subprocess` in `benchrunner.py` to set env vars or `taskset`/`start /affinity` prefixes per platform.
+* Prefer line charts across history? You already have `GET /api/results/{run_id}`; extend `app.js` to collect multiple run\_ids and plot a series.
+
+---
+
+If you want me to also add **CSV export**, **time-series dashboards per benchmark name**, or **affinity + governor control** for more stable perf numbers, I can extend this scaffold. For now, you’ve got a full working backbone: build, discover, run, persist, and visualize—clean and disciplined, no hand-waving.
+
+
+
+
+

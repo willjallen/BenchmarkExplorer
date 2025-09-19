@@ -1,0 +1,12 @@
+build_dir: build
+binary_dir: build/bin
+cmake_generator: Ninja
+cmake_build_type: Release
+additional_cmake_args: []
+default_run_options:
+  # Google Benchmark CLI defaults you can override in the UI:
+  time_unit: ns          # one of: ns, us, ms, s
+  repetitions: 1         # int or null
+  iterations: null       # int or null
+  min_time: null         # float seconds or null
+  threads: null          # int or null
