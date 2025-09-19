@@ -11,4 +11,4 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake")
 include(BenchUtils)
 
 # Add benchmarks (auto-adds any subdir with a CMakeLists.txt)
-add_subdirectory(benchmarks EXCLUDE_FROM_ALL)
+add_subdirectory(benchmarks)

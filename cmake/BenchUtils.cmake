@@ -14,7 +14,14 @@ if (NOT benchmark_FOUND)
     GIT_TAG v1.8.4
   )
   FetchContent_MakeAvailable(googlebenchmark)
+endif()
+
+if (TARGET benchmark AND NOT TARGET benchmark::benchmark)
   add_library(benchmark::benchmark ALIAS benchmark)
+endif()
+
+if (NOT TARGET benchmark::benchmark)
+  message(FATAL_ERROR "benchmark::benchmark target not available; ensure Google Benchmark is installed")
 endif()
 
 # Helper to define a benchmark with sane defaults.

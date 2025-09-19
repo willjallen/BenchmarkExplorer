@@ -1,6 +1,6 @@
 build_dir: build
 binary_dir: build/bin
-cmake_generator: Ninja
+cmake_generator: "Unix Makefiles"
 cmake_build_type: Release
 additional_cmake_args: []
 default_run_options:

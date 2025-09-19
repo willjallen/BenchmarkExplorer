@@ -33,7 +33,7 @@ Edit `benchconfig.yaml` to taste:
 ```yaml
 build_dir: build
 binary_dir: build/bin
-cmake_generator: Ninja          # or "Unix Makefiles" / "NMake Makefiles"
+cmake_generator: "Unix Makefiles"  # or "Ninja" / "NMake Makefiles"
 cmake_build_type: Release
 additional_cmake_args: []       # e.g. ["-DCMAKE_CXX_COMPILER=clang++"]
 default_run_options:
@@ -91,7 +91,7 @@ BENCHMARK_MAIN();
 ### 4) Build from the CLI (optional; the UI can also build)
 
 ```bash
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ```
 
@@ -100,10 +100,10 @@ Executables appear in `build/bin/`.
 ### 5) Run the web server
 
 ```bash
-uvicorn webserver.app:app --reload
+python -m webserver --reload
 ```
 
-Open [http://127.0.0.1:8000/](http://127.0.0.1:8000/) (or the URL uvicorn prints).
+Open [http://127.0.0.1:8000/](http://127.0.0.1:8000/) (or the URL that prints). Use `--host` / `--port` flags or `BENCHHUB_HOST` / `BENCHHUB_PORT` env vars to adjust.
 
 * The UI will discover executables in `build/bin/`.
 * You can press **Build All** from the UI to configure & build via CMake.
